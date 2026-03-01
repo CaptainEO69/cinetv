@@ -333,6 +333,14 @@ body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:9999;o
     </div>
 
     <div class="loaded-files" id="loadedFiles"></div>
+    <div id="restoreInfo" style="display:none;margin-top:16px;padding:14px 18px;background:var(--gold-glow);border:1px solid rgba(232,182,0,.2);border-radius:12px;text-align:center">
+      <div style="font-size:.85rem;font-weight:600;color:var(--gold);margin-bottom:6px">📂 Données précédentes restaurées</div>
+      <div style="font-size:.75rem;color:var(--text-dim)" id="restoreStats"></div>
+      <div style="margin-top:10px;display:flex;gap:8px;justify-content:center">
+        <button class="proceed-btn" style="margin:0;padding:10px 24px;font-size:.82rem" onclick="goToChannelSelect()">Continuer →</button>
+        <button class="ch-action-btn" style="padding:10px 16px" onclick="clearAndReset()">🗑️ Tout effacer</button>
+      </div>
+    </div>
     <button class="proceed-btn" id="proceedBtn" disabled onclick="goToChannelSelect()">Sélectionner les chaînes →</button>
   </div>
 </div>
@@ -434,7 +442,6 @@ let searchMode = 'all'; // 'all' | 'person'
 let browseDate = 'all';
 
 // People index: extracted from XMLTV credits
-// { personKey: { name, roles: [{ type, title, channelId, start, stop, channelName }] } }
 let peopleIndex = {};
 
 // TMDB
@@ -442,6 +449,159 @@ let TMDB_KEY = localStorage.getItem('cinetv_tmdb_key') || '';
 const tmdbCache = {};
 const tmdbQueue = [];
 let tmdbProcessing = false;
+
+// ═══════════════════════════════════════════════════════════
+// IndexedDB PERSISTENCE
+// ═══════════════════════════════════════════════════════════
+const DB_NAME = 'CineTVPro';
+const DB_VERSION = 1;
+const DB_STORE = 'appdata';
+
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => { req.result.createObjectStore(DB_STORE); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function dbPut(key, value) {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, 'readwrite');
+      tx.objectStore(DB_STORE).put(value, key);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    });
+  } catch (e) { console.warn('DB put error:', e); }
+}
+
+async function dbGet(key) {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, 'readonly');
+      const req = tx.objectStore(DB_STORE).get(key);
+      req.onsuccess = () => { db.close(); resolve(req.result); };
+      req.onerror = () => { db.close(); reject(req.error); };
+    });
+  } catch (e) { console.warn('DB get error:', e); return undefined; }
+}
+
+async function dbClear() {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, 'readwrite');
+      tx.objectStore(DB_STORE).clear();
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    });
+  } catch (e) { console.warn('DB clear error:', e); }
+}
+
+// Serialize: convert Date objects to ISO strings for storage
+function serializeChannels(channels) {
+  const out = {};
+  for (const [id, ch] of Object.entries(channels)) {
+    out[id] = {
+      name: ch.name,
+      programs: ch.programs.map(p => ({
+        ...p,
+        start: p.start instanceof Date ? p.start.toISOString() : p.start,
+        stop: p.stop instanceof Date ? p.stop.toISOString() : p.stop,
+      }))
+    };
+  }
+  return out;
+}
+
+function serializePeople(people) {
+  const out = {};
+  for (const [key, person] of Object.entries(people)) {
+    out[key] = {
+      name: person.name,
+      roles: person.roles.map(r => ({
+        ...r,
+        start: r.start instanceof Date ? r.start.toISOString() : r.start,
+        stop: r.stop instanceof Date ? r.stop.toISOString() : r.stop,
+      }))
+    };
+  }
+  return out;
+}
+
+// Deserialize: convert ISO strings back to Date objects
+function deserializeChannels(data) {
+  const out = {};
+  for (const [id, ch] of Object.entries(data)) {
+    out[id] = {
+      name: ch.name,
+      programs: ch.programs.map(p => ({
+        ...p,
+        start: p.start ? new Date(p.start) : null,
+        stop: p.stop ? new Date(p.stop) : null,
+      }))
+    };
+  }
+  return out;
+}
+
+function deserializePeople(data) {
+  const out = {};
+  for (const [key, person] of Object.entries(data)) {
+    out[key] = {
+      name: person.name,
+      roles: person.roles.map(r => ({
+        ...r,
+        start: r.start ? new Date(r.start) : null,
+        stop: r.stop ? new Date(r.stop) : null,
+      }))
+    };
+  }
+  return out;
+}
+
+async function saveAllData() {
+  try {
+    await dbPut('rawChannels', serializeChannels(rawChannels));
+    await dbPut('peopleIndex', serializePeople(peopleIndex));
+    await dbPut('loadedFileNames', loadedFileNames);
+    await dbPut('selectedChannelIds', Array.from(selectedChannelIds));
+    console.log('💾 Données sauvegardées dans IndexedDB');
+  } catch (e) { console.warn('Erreur sauvegarde:', e); }
+}
+
+async function loadSavedData() {
+  try {
+    const channels = await dbGet('rawChannels');
+    const people = await dbGet('peopleIndex');
+    const files = await dbGet('loadedFileNames');
+    const selected = await dbGet('selectedChannelIds');
+
+    if (channels && Object.keys(channels).length > 0) {
+      rawChannels = deserializeChannels(channels);
+      if (people) peopleIndex = deserializePeople(people);
+      if (files) loadedFileNames = files;
+      if (selected) selectedChannelIds = new Set(selected);
+      console.log('📂 Données restaurées depuis IndexedDB');
+      return true;
+    }
+  } catch (e) { console.warn('Erreur restauration:', e); }
+  return false;
+}
+
+async function clearSavedData() {
+  await dbClear();
+  rawChannels = {};
+  peopleIndex = {};
+  loadedFileNames = [];
+  selectedChannelIds.clear();
+  renderLoadedFiles();
+  console.log('🗑️ Données supprimées');
+}
 
 const CINEMA_KW = [
   'ciné','cine','cinema','cinéma','movie','film','ocs','hbo','starz','epix',
@@ -499,6 +659,7 @@ async function handleFiles(fileList) {
   }
   showProgress('Terminé !', 100);
   renderLoadedFiles();
+  saveAllData();
   setTimeout(hideProgress, 1200);
 }
 
@@ -538,7 +699,7 @@ async function importFromURL() {
     if (ul.endsWith('.zip') || ct.includes('zip')) { await handleZip(await resp.arrayBuffer(), url.split('/').pop()); }
     else if (ul.endsWith('.gz') || ct.includes('gzip')) { handleXML(handleGzip(await resp.arrayBuffer()), url.split('/').pop()); }
     else { handleXML(await resp.text(), url.split('/').pop()); }
-    showProgress('Terminé !', 100); renderLoadedFiles(); input.value = '';
+    showProgress('Terminé !', 100); renderLoadedFiles(); saveAllData(); input.value = '';
     setTimeout(hideProgress, 1200);
   } catch (e) { showUrlError(e.message); logProgress('❌ ' + e.message); hideProgress(); }
   finally { btn.disabled = false; btn.textContent = 'Importer'; }
@@ -715,6 +876,7 @@ function updateSelectedCount() { document.getElementById('selectedCount').textCo
 function launchApp() {
   if (selectedChannelIds.size === 0) { alert('Sélectionne au moins une chaîne'); return; }
   showScreen('screenApp');
+  saveAllData();
   initApp();
 }
 
@@ -1128,6 +1290,38 @@ function showScreen(id) {
 }
 
 function esc(s) { if (!s) return ''; const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+// ═══════════════════════════════════════════════════════════
+// AUTO-RESTORE ON PAGE LOAD
+// ═══════════════════════════════════════════════════════════
+
+async function clearAndReset() {
+  await clearSavedData();
+  document.getElementById('restoreInfo').style.display = 'none';
+  document.getElementById('proceedBtn').style.display = '';
+  renderLoadedFiles();
+}
+
+(async function autoRestore() {
+  const restored = await loadSavedData();
+  if (restored) {
+    const tCh = Object.keys(rawChannels).length;
+    const tPr = Object.values(rawChannels).reduce((s, c) => s + c.programs.length, 0);
+    const tPp = Object.keys(peopleIndex).length;
+
+    renderLoadedFiles();
+
+    // Show restore info
+    document.getElementById('restoreInfo').style.display = 'block';
+    document.getElementById('restoreStats').textContent = `${tCh} chaînes · ${tPr} programmes · ${tPp} personnes`;
+
+    // If channels were previously selected, go straight to app
+    if (selectedChannelIds.size > 0) {
+      showScreen('screenApp');
+      initApp();
+    }
+  }
+})();
 </script>
 </body>
 </html>
